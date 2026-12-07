@@ -143,11 +143,12 @@ app.post('/chat', async (req, res) => {
     // 1. 存用户消息
     const { error: userInsertError } = await supabase.from('messages').insert({
       session_id: sessionId,
+      request_id: requestId,
       role: 'user',
       content: message,
       visible: true
     });
-    if (userInsertError) throw userInsertError;
+    if (userInsertError && userInsertError.code !== '23505') throw userInsertError;
 
     // 2. 拉记忆摘要
     const { data: memories } = await supabase
@@ -233,16 +234,28 @@ ${memoryText || '暂无'}`
 
     if (!response.ok) throw new Error(`DeepSeek 报错: ${response.status}`);
     const data = await response.json();
-    const reply = data.choices[0].message.content;
+    let reply = data.choices[0].message.content;
 
-    // 6. 存 AI 回复
+    // 6. Store one assistant reply per request, even if a retry races with a prior attempt.
     const { error: assistantInsertError } = await supabase.from('messages').insert({
       session_id: sessionId,
+      request_id: requestId,
       role: 'assistant',
       content: reply,
       visible: true
     });
-    if (assistantInsertError) throw assistantInsertError;
+    if (assistantInsertError?.code === '23505') {
+      const { data: savedReply, error: savedReplyError } = await supabase.from('messages')
+        .select('content')
+        .eq('session_id', sessionId)
+        .eq('request_id', requestId)
+        .eq('role', 'assistant')
+        .maybeSingle();
+      if (savedReplyError) throw savedReplyError;
+      if (savedReply?.content) reply = savedReply.content;
+    } else if (assistantInsertError) {
+      throw assistantInsertError;
+    }
 
     const reasoning = data.choices[0].message.reasoning_content || '';
     const { error: completeError } = await supabase.from('chat_requests')
