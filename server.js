@@ -96,17 +96,58 @@ async function compressMemory(sessionId) {
 
 // 核心聊天接口
 app.post('/chat', async (req, res) => {
-  const { message, sessionId = 1 } = req.body;
+  const { message, sessionId = 1, requestId } = req.body;
   if (!message) return res.status(400).json({ error: '消息不能为空' });
+  if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) {
+    return res.status(400).json({ error: '请求标识无效，请重新发送' });
+  }
 
+  let ownsRequest = false;
   try {
+    const { error: claimError } = await supabase.from('chat_requests').insert({
+      session_id: sessionId,
+      request_id: requestId,
+      status: 'processing'
+    });
+
+    if (claimError && claimError.code !== '23505') throw claimError;
+
+    if (claimError?.code === '23505') {
+      const { data: existing, error: readError } = await supabase
+        .from('chat_requests')
+        .select('status, reply, reasoning')
+        .eq('session_id', sessionId)
+        .eq('request_id', requestId)
+        .maybeSingle();
+      if (readError) throw readError;
+
+      if (existing?.status === 'completed' && existing.reply) {
+        return res.json({ reply: existing.reply, reasoning: existing.reasoning || '', duplicate: true });
+      }
+      if (existing?.status === 'processing') {
+        return res.status(409).json({ error: '这条消息正在处理中，请稍后重试' });
+      }
+
+      const { data: reclaimed, error: reclaimError } = await supabase
+        .from('chat_requests')
+        .update({ status: 'processing', reply: null, reasoning: null, updated_at: new Date().toISOString() })
+        .eq('session_id', sessionId)
+        .eq('request_id', requestId)
+        .eq('status', 'failed')
+        .select('request_id')
+        .maybeSingle();
+      if (reclaimError) throw reclaimError;
+      if (!reclaimed) return res.status(409).json({ error: '这条消息正在处理中，请稍后重试' });
+    }
+    ownsRequest = true;
     // 1. 存用户消息
-    await supabase.from('messages').insert({
+    const { error: userInsertError } = await supabase.from('messages').insert({
       session_id: sessionId,
       role: 'user',
       content: message,
       visible: true
     });
+    if (userInsertError) throw userInsertError;
 
     // 2. 拉记忆摘要
     const { data: memories } = await supabase
@@ -195,22 +236,38 @@ ${memoryText || '暂无'}`
     const reply = data.choices[0].message.content;
 
     // 6. 存 AI 回复
-    await supabase.from('messages').insert({
+    const { error: assistantInsertError } = await supabase.from('messages').insert({
       session_id: sessionId,
       role: 'assistant',
       content: reply,
       visible: true
     });
+    if (assistantInsertError) throw assistantInsertError;
+
+    const reasoning = data.choices[0].message.reasoning_content || '';
+    const { error: completeError } = await supabase.from('chat_requests')
+      .update({ status: 'completed', reply, reasoning, updated_at: new Date().toISOString() })
+      .eq('session_id', sessionId)
+      .eq('request_id', requestId);
+    if (completeError) throw completeError;
 
     // 7. 触发记忆压缩（异步，不影响回复）
     compressMemory(sessionId);
 
         res.json({
       reply: reply,
-      reasoning: data.choices[0].message.reasoning_content || ''
+      reasoning,
+      duplicate: false
     });
 
   } catch (error) {
+    if (ownsRequest) {
+      await supabase.from('chat_requests')
+        .update({ status: 'failed', updated_at: new Date().toISOString() })
+        .eq('session_id', sessionId)
+        .eq('request_id', requestId)
+        .eq('status', 'processing');
+    }
     console.error('聊天出错:', error);
     res.status(500).json({ error: '服务暂时出错了，请稍后再试' });
   }
