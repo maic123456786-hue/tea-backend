@@ -40,11 +40,35 @@ app.get('/', (req, res) => {
   res.send('服务正常，tea的家正在运行！');
 });
 
+// 记忆读取预算：旧摘要继续留在数据库中，只限制每次送入模型的上下文量
+function buildMemoryContext(memories, maxChars = 10000, maxItems = 35) {
+  const items = (memories || [])
+    .filter(item => typeof item.summary === 'string' && item.summary.trim())
+    .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
+
+  const selected = [];
+  let usedChars = 0;
+  for (const item of items) {
+    const summary = item.summary.trim();
+    if (selected.length >= maxItems) break;
+    if (usedChars + summary.length > maxChars) continue;
+    selected.push(summary);
+    usedChars += summary.length;
+  }
+
+  return selected.reverse().join('\\n');
+}
+
+// 防止同一会话在短时间内并发压缩同一批消息
+const memoryCompressionLocks = new Set();
+
 // 辅助函数：记忆压缩
 async function compressMemory(sessionId) {
+  if (memoryCompressionLocks.has(String(sessionId))) return;
+  memoryCompressionLocks.add(String(sessionId));
   try {
-    // 1. 取出最早的 20 条可见消息
-    const { data: oldMessages } = await supabase
+    // 只处理最早的 20 条可见消息；原文只有在摘要成功写入后才归档
+    const { data: oldMessages, error: readError } = await supabase
       .from('messages')
       .select('id, role, content')
       .eq('session_id', sessionId)
@@ -52,9 +76,9 @@ async function compressMemory(sessionId) {
       .order('created_at', { ascending: true })
       .limit(20);
 
+    if (readError) throw readError;
     if (!oldMessages || oldMessages.length < 20) return;
 
-    // 2. 用辅助模型压缩
     const summaryResponse = await fetch('https://api.deepseek.com/chat/completions', {
       method: 'POST',
       headers: {
@@ -64,33 +88,39 @@ async function compressMemory(sessionId) {
       body: JSON.stringify({
         model: 'deepseek-chat',
         messages: [
-          { role: 'system', content: '请把下面这段对话压缩成简短中文摘要。必须按每条消息的 role 区分说话人（user=tea，assistant=张舟），结合该条消息自身的视角解析“我/你/他/她/我们”、省略主语、引用和转述；保留已确认事实、人物、昵称及关系时，用明确姓名记录动作发出者、动作承受者和称呼者、被称呼者，不要把原句中的“我/你”直接照搬进摘要。区分事实、愿望、假设、玩笑和角色扮演；有歧义或无法确定的内容标记为未确认，绝不能猜测、补全或颠倒。' },
-          { role: 'user', content: oldMessages.map(m => `${m.role}: ${m.content}`).join('\n') }
+          { role: 'system', content: '请把对话压缩成准确、可供未来聊天使用的中文记忆摘要，控制在 800-1200 个汉字以内。按每条消息的 role 区分说话人（user=tea，assistant=张舟），结合消息自身视角解析人称、指代、动作发出者和承受者。优先保留稳定事实、用户明确偏好与纠正、人物关系和称呼方向、重要事件、已经做过的决定、未完成事项及其结果。区分事实、愿望、假设、玩笑和角色扮演；不要把短暂闲聊、重复表达和无关细节写成长篇。不能确定的内容标记为未确认，绝不能猜测、补全或颠倒。' },
+          { role: 'user', content: oldMessages.map(m => `${m.role}: ${m.content}`).join('\\n') }
         ],
-        temperature: 0.3
+        temperature: 0.2,
+        max_tokens: 1400
       })
     });
 
-    if (!summaryResponse.ok) return;
+    if (!summaryResponse.ok) throw new Error(`记忆摘要模型报错: ${summaryResponse.status}`);
     const summaryData = await summaryResponse.json();
-    const summary = summaryData.choices[0].message.content;
+    const summary = summaryData.choices?.[0]?.message?.content?.trim();
+    if (!summary) throw new Error('记忆摘要为空');
 
-    // 3. 存进 memories 表
-    await supabase.from('memories').insert({
+    // 必须确认摘要写入成功，才允许把对应原消息归档
+    const { error: insertError } = await supabase.from('memories').insert({
       session_id: sessionId,
-      summary: summary
+      summary
     });
+    if (insertError) throw insertError;
 
-    // 4. 把旧消息标记为不可见
     const ids = oldMessages.map(m => m.id);
-    await supabase
+    const { error: archiveError } = await supabase
       .from('messages')
       .update({ visible: false })
-      .in('id', ids);
+      .in('id', ids)
+      .eq('session_id', sessionId);
+    if (archiveError) throw archiveError;
 
     console.log('✅ 记忆压缩完成，压缩了', ids.length, '条消息');
   } catch (e) {
     console.log('压缩出错:', e.message);
+  } finally {
+    memoryCompressionLocks.delete(String(sessionId));
   }
 }
 
@@ -153,9 +183,9 @@ app.post('/chat', async (req, res) => {
     // 2. 拉记忆摘要
     const { data: memories } = await supabase
       .from('memories')
-      .select('summary')
+      .select('summary, timestamp')
       .eq('session_id', sessionId)
-      .order('timestamp', { ascending: true });
+      .order('timestamp', { ascending: false });
 
     // 3. 拉最近的可见消息
     const { data: history } = await supabase
@@ -164,7 +194,7 @@ app.post('/chat', async (req, res) => {
       .eq('session_id', sessionId)
       .eq('visible', true)
       .order('created_at', { ascending: false })
-      .limit(20);
+      .limit(40);
 
 
     // 4. 组装上下文
@@ -310,9 +340,9 @@ app.post('/calendar-reply', async (req, res) => {
     // 读取长期记忆
     const { data: memories, error: memoryError } = await supabase
       .from('memories')
-      .select('summary')
+      .select('summary, timestamp')
       .eq('session_id', sessionId)
-      .order('timestamp', { ascending: true });
+      .order('timestamp', { ascending: false });
 
     if (memoryError) {
       throw memoryError;
