@@ -200,7 +200,7 @@ app.post('/chat', async (req, res) => {
     // 4. 组装上下文
    
 
-    const memoryText = (memories || []).map(m => m.summary).join('\n');
+    const memoryText = buildMemoryContext(memories, 10000, 35);
 
     const messages = [
       {
@@ -361,9 +361,7 @@ app.post('/calendar-reply', async (req, res) => {
       throw historyError;
     }
 
-    const memoryText = (memories || [])
-      .map((item) => item.summary)
-      .join('\n');
+    const memoryText = buildMemoryContext(memories, 10000, 35);
 
     const chatHistory = (history || [])
       .reverse()
