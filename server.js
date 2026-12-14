@@ -119,6 +119,17 @@ async function compressMemory(sessionId) {
     if (readError) throw readError;
     if (!oldMessages || oldMessages.length < 20) return;
 
+    // 压缩时也使用当前会话的角色名称，避免新角色的摘要被误标为张舟。
+    const { data: memorySession, error: memorySessionError } = await supabase
+      .from('sessions')
+      .select('persona_name')
+      .eq('id', sessionId)
+      .maybeSingle();
+    if (memorySessionError) throw memorySessionError;
+    const assistantSpeaker = Number(sessionId) === 1
+      ? '张舟'
+      : (memorySession?.persona_name?.trim() || '当前窗口角色');
+
     const summaryResponse = await fetch('https://api.deepseek.com/chat/completions', {
       method: 'POST',
       headers: {
@@ -128,7 +139,7 @@ async function compressMemory(sessionId) {
       body: JSON.stringify({
         model: 'deepseek-chat',
         messages: [
-          { role: 'system', content: '请把对话压缩成准确、可供未来聊天使用的中文记忆摘要，控制在 800-1200 个汉字以内。按每条消息的 role 区分说话人（user=tea，assistant=张舟），结合消息自身视角解析人称、指代、动作发出者和承受者。优先保留稳定事实、用户明确偏好与纠正、人物关系和称呼方向、重要事件、已经做过的决定、未完成事项及其结果。区分事实、愿望、假设、玩笑和角色扮演；不要把短暂闲聊、重复表达和无关细节写成长篇。不能确定的内容标记为未确认，绝不能猜测、补全或颠倒。' },
+          { role: 'system', content: `请只根据当前这个会话提供的消息，压缩成准确、可供该会话未来聊天使用的中文记忆摘要，控制在 800-1200 个汉字以内。绝对不要引入、猜测或混入其他窗口、其他角色或其他会话的信息。按每条消息的 role 区分说话人（user=tea，assistant=${assistantSpeaker}），结合消息自身视角解析人称、指代、动作发出者和承受者。优先保留稳定事实、用户明确偏好与纠正、人物关系和称呼方向、重要事件、已经做过的决定、未完成事项及其结果。区分事实、愿望、假设、玩笑和角色扮演；不要把短暂闲聊、重复表达和无关细节写成长篇。不能确定的内容标记为未确认，绝不能猜测、补全或颠倒。摘要中的角色身份必须以当前会话为准，不要把助手统一写成张舟。` },
           { role: 'user', content: oldMessages.map(m => `${m.role}: ${m.content}`).join('\\n') }
         ],
         temperature: 0.2,
