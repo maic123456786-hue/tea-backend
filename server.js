@@ -4,7 +4,7 @@ const { createClient } = require('@supabase/supabase-js');
 const app = express();
 const cors = require('cors');
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '12mb' }));
 
 function getBeijingTimeContext() {
   const now = new Date();
@@ -125,9 +125,35 @@ async function compressMemory(sessionId) {
 }
 
 // 核心聊天接口
+app.post('/chat-image', async (req, res) => {
+  try {
+    const { sessionId = 1, imageData, mimeType } = req.body || {};
+    const numericSessionId = Number(sessionId);
+    if (!Number.isSafeInteger(numericSessionId) || numericSessionId <= 0) return res.status(400).json({ error: '会话编号无效' });
+    if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(mimeType)) return res.status(400).json({ error: '仅支持 JPG、PNG、WEBP 或 GIF 图片' });
+    if (typeof imageData !== 'string' || !imageData.startsWith('data:' + mimeType + ';base64,')) return res.status(400).json({ error: '图片数据格式无效' });
+    const base64 = imageData.split(',')[1] || '';
+    const buffer = Buffer.from(base64, 'base64');
+    if (!buffer.length || buffer.length > 8 * 1024 * 1024) return res.status(413).json({ error: '图片不能超过 8MB' });
+    const { data: session, error: sessionError } = await supabase.from('sessions').select('id').eq('id', numericSessionId).maybeSingle();
+    if (sessionError) throw sessionError;
+    if (!session) return res.status(404).json({ error: '聊天窗口不存在' });
+    const extension = mimeType === 'image/jpeg' ? 'jpg' : mimeType.split('/')[1];
+    const objectPath = numericSessionId + '/' + require('crypto').randomUUID() + '.' + extension;
+    const { error: uploadError } = await supabase.storage.from('chat-images').upload(objectPath, buffer, { contentType: mimeType, upsert: false, cacheControl: '31536000' });
+    if (uploadError) throw uploadError;
+    const { data: publicData } = supabase.storage.from('chat-images').getPublicUrl(objectPath);
+    return res.json({ imageUrl: publicData.publicUrl });
+  } catch (error) {
+    console.error('聊天图片上传失败:', error);
+    return res.status(500).json({ error: '图片上传失败，请稍后重试' });
+  }
+});
+
 app.post('/chat', async (req, res) => {
-  const { message, sessionId = 1, requestId } = req.body;
-  if (!message) return res.status(400).json({ error: '消息不能为空' });
+  const { message, imageUrl, sessionId = 1, requestId } = req.body;
+  if ((!message || !String(message).trim()) && !imageUrl) return res.status(400).json({ error: '请先输入文字或选择图片' });
+  if (imageUrl && (typeof imageUrl !== 'string' || !imageUrl.startsWith('https://'))) return res.status(400).json({ error: '图片地址无效' });
   if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) {
     return res.status(400).json({ error: '请求标识无效，请重新发送' });
   }
@@ -175,7 +201,7 @@ app.post('/chat', async (req, res) => {
       session_id: sessionId,
       request_id: requestId,
       role: 'user',
-      content: message,
+      content: imageUrl ? `[[TEA_IMAGE:${imageUrl}]]\\n${String(message || '').trim()}` : String(message).trim(),
       visible: true
     });
     if (userInsertError && userInsertError.code !== '23505') throw userInsertError;
@@ -262,7 +288,16 @@ ${memoryText || '暂无'}`
       },
       ...(history || [])
         .reverse()
-        .map(m => ({ role: m.role, content: m.content }))
+        .map(m => {
+          const match = m.role === 'user' && typeof m.content === 'string'
+            ? m.content.match(/^\\[\\[TEA_IMAGE:(https:\\/\\/[^\\]]+)\\]\\]\\n?([\\s\\S]*)$/)
+            : null;
+          if (!match) return { role: m.role, content: m.content };
+          const parts = [];
+          if (match[2]?.trim()) parts.push({ type: 'text', text: match[2].trim() });
+          parts.push({ type: 'image_url', image_url: { url: match[1], detail: 'auto' } });
+          return { role: m.role, content: parts };
+        })
     ];
 
 
@@ -289,7 +324,7 @@ ${memoryText || '暂无'}`
         'Authorization': `Bearer ${process.env.DEEPSEEK_API_KEY}`
       },
       body: JSON.stringify({
-        model: 'deepseek-v4-pro',
+        model: imageUrl || (history || []).some(m => typeof m.content === 'string' && m.content.includes('[[TEA_IMAGE:')) ? 'deepseek-flash' : 'deepseek-v4-pro',
         messages: messages,
         temperature: 0.7,
         thinking: { type: 'enabled' }
