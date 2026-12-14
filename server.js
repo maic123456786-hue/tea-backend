@@ -35,6 +35,33 @@ const supabase = createClient(
   process.env.SUPABASEKEY
 );
 
+
+ // Avatar image normalization runs server-side so mobile browser decoder quirks
+ // cannot block avatar selection.
+ app.post('/avatar-image', async (req, res) => {
+   try {
+     const { imageData } = req.body || {};
+     if (typeof imageData !== 'string' || !/^data:image\/(?:jpeg|png|webp|gif|avif);base64,/i.test(imageData)) {
+       return res.status(400).json({ error: '图片数据格式无效' });
+     }
+     const base64 = imageData.slice(imageData.indexOf(',') + 1);
+     const buffer = Buffer.from(base64, 'base64');
+     if (!buffer.length || buffer.length > 8 * 1024 * 1024) {
+       return res.status(413).json({ error: '原图不能超过 8MB，请先压缩后重试' });
+     }
+     const sharp = require('sharp');
+     const output = await sharp(buffer, { failOn: 'none', limitInputPixels: 40000000 })
+       .rotate()
+       .resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true })
+       .webp({ quality: 82, effort: 4 })
+       .toBuffer();
+     return res.json({ imageUrl: 'data:image/webp;base64,' + output.toString('base64') });
+   } catch (error) {
+     console.error('头像图片处理失败:', error);
+     return res.status(422).json({ error: '服务器也无法解析这张图片，请尝试重新保存原图' });
+   }
+ });
+
 // 根路径
 app.get('/', (req, res) => {
   res.send('服务正常，tea的家正在运行！');
