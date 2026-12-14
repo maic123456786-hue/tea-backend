@@ -432,13 +432,46 @@ ${memoryText || '暂无'}`
 });
 
 
+// 会话管理：每个会话独立保存聊天记录与长期记忆（均按 session_id 隔离）
+app.get('/sessions', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('sessions')
+      .select('id, name, created_at, updated_at')
+      .order('updated_at', { ascending: false });
+    if (error) throw error;
+    res.json({ sessions: data || [] });
+  } catch (error) {
+    console.error('获取会话列表失败:', error);
+    res.status(500).json({ error: '获取会话列表失败' });
+  }
+});
+
+app.post('/sessions', async (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 60) : '';
+  if (!name) return res.status(400).json({ error: '会话名称不能为空' });
+  try {
+    const now = new Date().toISOString();
+    const { data, error } = await supabase
+      .from('sessions')
+      .insert({ name, updated_at: now })
+      .select('id, name, created_at, updated_at')
+      .single();
+    if (error) throw error;
+    res.status(201).json({ session: data });
+  } catch (error) {
+    console.error('创建会话失败:', error);
+    res.status(500).json({ error: '创建会话失败' });
+  }
+});
+
 // 👇 新增：拉取历史消息的接口
 app.get('/history', async (req, res) => {
   const sessionId = req.query.sessionId || 1;
   try {
     const { data } = await supabase
       .from('messages')
-      .select('role, content')
+      .select('role, content, created_at, request_id, reasoning_content')
       .eq('session_id', sessionId)
       .eq('visible', true)
       .order('created_at', { ascending: false })
