@@ -202,6 +202,13 @@ app.post('/chat', async (req, res) => {
 
     const memoryText = buildMemoryContext(memories, 10000, 35);
 
+    const { data: sessionConfig, error: sessionConfigError } = await supabase
+      .from('sessions')
+      .select('persona_name, persona_personality, persona_relationship')
+      .eq('id', sessionId)
+      .maybeSingle();
+    if (sessionConfigError) throw sessionConfigError;
+
     const messages = [
       {
         role: 'system',
@@ -258,6 +265,21 @@ ${memoryText || '暂无'}`
         .map(m => ({ role: m.role, content: m.content }))
     ];
 
+
+    // Only non-legacy sessions use their own persona profile. Session #1 keeps
+    // the original Zhang Zhou prompt byte-for-byte, preserving its established persona.
+    if (Number(sessionId) !== 1 && sessionConfig?.persona_name?.trim()) {
+      const personaName = sessionConfig.persona_name.trim().slice(0, 60);
+      const personality = (sessionConfig.persona_personality || '').trim().slice(0, 4000);
+      const relationship = (sessionConfig.persona_relationship || '').trim().slice(0, 1000);
+      messages[0].content = `你的名字叫${personaName}。你正在和 tea 聊天。\n\n` +
+        `【关系设定】\n${relationship || '你是 tea 自行设定的聊天伙伴，具体关系以你们的对话和用户设定为准。'}\n\n` +
+        `【性格与表达】\n${personality || '自然、真诚、口语化地交流，结合上下文回应，不要使用固定客服话术。'}\n\n` +
+        `你知道自己是 AI，也可以自然接受 tea 为当前角色建立的身份、背景和互动设定；不要擅自把角色设定改成另一种关系，也不要反复强调设定。\n` +
+        `准确理解每条消息的说话人、人物指代、动作发出者与承受者；区分事实、假设、玩笑、引用和角色扮演。不确定且会影响回答时，简短确认，不要编造。\n` +
+        `请保持对话连续性，不要把其他聊天窗口的人设或记忆带入当前窗口。\n\n` +
+        `${getBeijingTimeContext()}\n\n[当前窗口的长期记忆]\n${memoryText || '暂无'}`;
+    }
 
     // 5. 调 DeepSeek
         const response = await fetch('https://api.deepseek.com/chat/completions', {
@@ -437,7 +459,7 @@ app.get('/sessions', async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('sessions')
-      .select('id, name, created_at, updated_at')
+      .select('id, name, created_at, updated_at, persona_name, persona_personality, persona_relationship')
       .order('updated_at', { ascending: false });
     if (error) throw error;
     res.json({ sessions: data || [] });
@@ -454,14 +476,58 @@ app.post('/sessions', async (req, res) => {
     const now = new Date().toISOString();
     const { data, error } = await supabase
       .from('sessions')
-      .insert({ name, updated_at: now })
-      .select('id, name, created_at, updated_at')
+      .insert({ name, persona_name: '新角色', persona_personality: '', persona_relationship: '', updated_at: now })
+      .select('id, name, created_at, updated_at, persona_name, persona_personality, persona_relationship')
       .single();
     if (error) throw error;
     res.status(201).json({ session: data });
   } catch (error) {
     console.error('创建会话失败:', error);
     res.status(500).json({ error: '创建会话失败' });
+  }
+});
+
+app.patch('/sessions/:id', async (req, res) => {
+  const sessionId = Number(req.params.id);
+  if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
+    return res.status(400).json({ error: '会话编号无效' });
+  }
+
+  const allowed = ['name', 'persona_name', 'persona_personality', 'persona_relationship'];
+  const updates = {};
+  for (const key of allowed) {
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, key)) {
+      if (typeof req.body[key] !== 'string') {
+        return res.status(400).json({ error: `${key} 必须是文本` });
+      }
+      const max = key === 'persona_personality' ? 4000 : key === 'persona_relationship' ? 1000 : 60;
+      updates[key] = req.body[key].trim().slice(0, max);
+    }
+  }
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).json({ error: '没有提供需要更新的角色资料' });
+  }
+  if (updates.name !== undefined && !updates.name) {
+    return res.status(400).json({ error: '窗口名称不能为空' });
+  }
+  if (updates.persona_name !== undefined && !updates.persona_name) {
+    return res.status(400).json({ error: '角色名称不能为空' });
+  }
+
+  try {
+    updates.updated_at = new Date().toISOString();
+    const { data, error } = await supabase
+      .from('sessions')
+      .update(updates)
+      .eq('id', sessionId)
+      .select('id, name, created_at, updated_at, persona_name, persona_personality, persona_relationship')
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: '没有找到这个聊天窗口' });
+    res.json({ session: data });
+  } catch (error) {
+    console.error('更新角色资料失败:', error);
+    res.status(500).json({ error: '保存角色资料失败' });
   }
 });
 
