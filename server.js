@@ -142,8 +142,9 @@ app.post('/chat-image', async (req, res) => {
     const objectPath = numericSessionId + '/' + require('crypto').randomUUID() + '.' + extension;
     const { error: uploadError } = await supabase.storage.from('chat-images').upload(objectPath, buffer, { contentType: mimeType, upsert: false, cacheControl: '31536000' });
     if (uploadError) throw uploadError;
-    const { data: publicData } = supabase.storage.from('chat-images').getPublicUrl(objectPath);
-    return res.json({ imageUrl: publicData.publicUrl });
+    const { data: signedData, error: signedError } = await supabase.storage.from('chat-images').createSignedUrl(objectPath, 60 * 60 * 24 * 30);
+    if (signedError) throw signedError;
+    return res.json({ imageUrl: signedData.signedUrl, imagePath: objectPath });
   } catch (error) {
     console.error('聊天图片上传失败:', error);
     return res.status(500).json({ error: '图片上传失败，请稍后重试' });
@@ -151,9 +152,9 @@ app.post('/chat-image', async (req, res) => {
 });
 
 app.post('/chat', async (req, res) => {
-  const { message, imageUrl, sessionId = 1, requestId } = req.body;
-  if ((!message || !String(message).trim()) && !imageUrl) return res.status(400).json({ error: '请先输入文字或选择图片' });
-  if (imageUrl && (typeof imageUrl !== 'string' || !imageUrl.startsWith('https://'))) return res.status(400).json({ error: '图片地址无效' });
+  const { message, imagePath, sessionId = 1, requestId } = req.body;
+  if ((!message || !String(message).trim()) && !imagePath) return res.status(400).json({ error: '请先输入文字或选择图片' });
+  if (imagePath && (typeof imagePath !== 'string' || !imagePath.startsWith(String(sessionId) + '/') || imagePath.includes('..') || imagePath.length > 500)) return res.status(400).json({ error: '图片路径无效' });
   if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) {
     return res.status(400).json({ error: '请求标识无效，请重新发送' });
   }
@@ -201,7 +202,7 @@ app.post('/chat', async (req, res) => {
       session_id: sessionId,
       request_id: requestId,
       role: 'user',
-      content: imageUrl ? `[[TEA_IMAGE:${imageUrl}]]\n${String(message || '').trim()}` : String(message).trim(),
+      content: imagePath ? `[[TEA_IMAGE:${imagePath}]]\n${String(message || '').trim()}` : String(message).trim(),
       visible: true
     });
     if (userInsertError && userInsertError.code !== '23505') throw userInsertError;
@@ -234,6 +235,19 @@ app.post('/chat', async (req, res) => {
       .eq('id', sessionId)
       .maybeSingle();
     if (sessionConfigError) throw sessionConfigError;
+
+    const historyMessages = await Promise.all((history || []).reverse().map(async (m) => {
+      const match = m.role === 'user' && typeof m.content === 'string'
+        ? m.content.match(/^\[\[TEA_IMAGE:([^\]]+)\]\]\n?([\s\S]*)$/)
+        : null;
+      if (!match) return { role: m.role, content: m.content };
+      const { data: signed, error: signError } = await supabase.storage.from('chat-images').createSignedUrl(match[1], 60 * 60 * 24 * 30);
+      if (signError) throw signError;
+      const parts = [];
+      if (match[2]?.trim()) parts.push({ type: 'text', text: match[2].trim() });
+      parts.push({ type: 'image_url', image_url: { url: signed.signedUrl, detail: 'auto' } });
+      return { role: m.role, content: parts };
+    }));
 
     const messages = [
       {
@@ -286,18 +300,7 @@ ${getBeijingTimeContext()}
 [之前的记忆]
 ${memoryText || '暂无'}`
       },
-      ...(history || [])
-        .reverse()
-        .map(m => {
-          const match = m.role === 'user' && typeof m.content === 'string'
-            ? m.content.match(/^\[\[TEA_IMAGE:(https:\/\/[^\]]+)\]\]\n?([\s\S]*)$/)
-            : null;
-          if (!match) return { role: m.role, content: m.content };
-          const parts = [];
-          if (match[2]?.trim()) parts.push({ type: 'text', text: match[2].trim() });
-          parts.push({ type: 'image_url', image_url: { url: match[1], detail: 'auto' } });
-          return { role: m.role, content: parts };
-        })
+      ...historyMessages
     ];
 
 
@@ -324,7 +327,7 @@ ${memoryText || '暂无'}`
         'Authorization': `Bearer ${process.env.DEEPSEEK_API_KEY}`
       },
       body: JSON.stringify({
-        model: imageUrl || (history || []).some(m => typeof m.content === 'string' && m.content.includes('[[TEA_IMAGE:')) ? 'deepseek-flash' : 'deepseek-v4-pro',
+        model: imagePath || (history || []).some(m => typeof m.content === 'string' && m.content.includes('[[TEA_IMAGE:')) ? 'deepseek-flash' : 'deepseek-v4-pro',
         messages: messages,
         temperature: 0.7,
         thinking: { type: 'enabled' }
@@ -578,7 +581,16 @@ app.get('/history', async (req, res) => {
       .order('created_at', { ascending: false })
       .limit(50);
 
-    res.json({ history: (data || []).reverse() });
+    const history = await Promise.all((data || []).reverse().map(async (item) => {
+      const match = item.role === 'user' && typeof item.content === 'string'
+        ? item.content.match(/^\[\[TEA_IMAGE:([^\]]+)\]\]\n?([\s\S]*)$/)
+        : null;
+      if (!match) return item;
+      const { data: signed, error: signError } = await supabase.storage.from('chat-images').createSignedUrl(match[1], 60 * 60 * 24 * 30);
+      if (signError) throw signError;
+      return { ...item, content: match[2], image_path: match[1], image_url: signed.signedUrl };
+    }));
+    res.json({ history });
 
   } catch (e) {
     res.status(500).json({ error: '获取历史失败' });
