@@ -49,15 +49,28 @@ const supabase = createClient(
      if (!buffer.length || buffer.length > 8 * 1024 * 1024) {
        return res.status(413).json({ error: '原图不能超过 8MB，请先压缩后重试' });
      }
+     // Detect HEIF/HEIC by the ISO-BMFF file signature, not the filename or MIME type.
+     const isHeif = buffer.length >= 12 &&
+       buffer.toString('ascii', 4, 8) === 'ftyp' &&
+       /^(heic|heix|hevc|hevx|mif1|msf1)$/i.test(buffer.toString('ascii', 8, 12));
+     let normalizedBuffer = buffer;
+     if (isHeif) {
+       const convertHeic = require('heic-convert');
+       normalizedBuffer = Buffer.from(await convertHeic({
+         buffer,
+         format: 'JPEG',
+         quality: 0.92
+       }));
+     }
      const sharp = require('sharp');
-     const output = await sharp(buffer, { failOn: 'none', limitInputPixels: 40000000 })
+     const output = await sharp(normalizedBuffer, { failOn: 'none', limitInputPixels: 40000000 })
        .rotate()
        .resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true })
        .webp({ quality: 82, effort: 4 })
        .toBuffer();
      return res.json({ imageUrl: 'data:image/webp;base64,' + output.toString('base64') });
    } catch (error) {
-     console.error('头像图片处理失败:', error);
+     console.error('头像图片处理失败:', error?.stack || error);
      return res.status(422).json({ error: '服务器也无法解析这张图片，请尝试重新保存原图' });
    }
  });
