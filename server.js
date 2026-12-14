@@ -201,7 +201,7 @@ app.post('/chat', async (req, res) => {
       session_id: sessionId,
       request_id: requestId,
       role: 'user',
-      content: imageUrl ? `[[TEA_IMAGE:${imageUrl}]]\\n${String(message || '').trim()}` : String(message).trim(),
+      content: imageUrl ? `[[TEA_IMAGE:${imageUrl}]]\n${String(message || '').trim()}` : String(message).trim(),
       visible: true
     });
     if (userInsertError && userInsertError.code !== '23505') throw userInsertError;
@@ -290,7 +290,7 @@ ${memoryText || '暂无'}`
         .reverse()
         .map(m => {
           const match = m.role === 'user' && typeof m.content === 'string'
-            ? m.content.match(/^\\[\\[TEA_IMAGE:(https:\\/\\/[^\\]]+)\\]\\]\\n?([\\s\\S]*)$/)
+            ? m.content.match(/^\[\[TEA_IMAGE:(https:\/\/[^\]]+)\]\]\n?([\s\S]*)$/)
             : null;
           if (!match) return { role: m.role, content: m.content };
           const parts = [];
