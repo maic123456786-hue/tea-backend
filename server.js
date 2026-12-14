@@ -142,7 +142,7 @@ app.post('/chat-image', async (req, res) => {
     const objectPath = numericSessionId + '/' + require('crypto').randomUUID() + '.' + extension;
     const { error: uploadError } = await supabase.storage.from('chat-images').upload(objectPath, buffer, { contentType: mimeType, upsert: false, cacheControl: '31536000' });
     if (uploadError) throw uploadError;
-    const { data: signedData, error: signedError } = await supabase.storage.from('chat-images').createSignedUrl(objectPath, 60 * 60 * 24 * 30);
+    const { data: signedData, error: signedError } = await supabase.storage.from('chat-images').createSignedUrl(objectPath, 60 * 60 * 24 * 365);
     if (signedError) throw signedError;
     return res.json({ imageUrl: signedData.signedUrl, imagePath: objectPath });
   } catch (error) {
@@ -241,7 +241,7 @@ app.post('/chat', async (req, res) => {
         ? m.content.match(/^\[\[TEA_IMAGE:([^\]]+)\]\]\n?([\s\S]*)$/)
         : null;
       if (!match) return { role: m.role, content: m.content };
-      const { data: signed, error: signError } = await supabase.storage.from('chat-images').createSignedUrl(match[1], 60 * 60 * 24 * 30);
+      const { data: signed, error: signError } = await supabase.storage.from('chat-images').createSignedUrl(match[1], 60 * 60 * 24 * 365);
       if (signError) throw signError;
       const parts = [];
       if (match[2]?.trim()) parts.push({ type: 'text', text: match[2].trim() });
@@ -586,7 +586,7 @@ app.get('/history', async (req, res) => {
         ? item.content.match(/^\[\[TEA_IMAGE:([^\]]+)\]\]\n?([\s\S]*)$/)
         : null;
       if (!match) return item;
-      const { data: signed, error: signError } = await supabase.storage.from('chat-images').createSignedUrl(match[1], 60 * 60 * 24 * 30);
+      const { data: signed, error: signError } = await supabase.storage.from('chat-images').createSignedUrl(match[1], 60 * 60 * 24 * 365);
       if (signError) throw signError;
       return { ...item, content: match[2], image_path: match[1], image_url: signed.signedUrl };
     }));
