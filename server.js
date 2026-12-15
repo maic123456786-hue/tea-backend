@@ -76,7 +76,17 @@ const supabase = createClient(
  });
 
 // Preview-only diagnostic for verifying the private Engawa MCP bridge.
+// Keep this route private: it invokes an upstream read tool and must not be publicly triggerable.
 app.get('/engawa-diagnostic', async (req, res) => {
+  const expected = process.env.ENGAWA_ACCESS_TOKEN || '';
+  const supplied = req.get('authorization') || '';
+  const valid = Boolean(expected) && supplied.length === expected.length + 7 &&
+    supplied.slice(0, 7) === 'Bearer ' &&
+    require('crypto').timingSafeEqual(Buffer.from(supplied.slice(7)), Buffer.from(expected));
+  if (!valid) return res.status(expected ? 401 : 503).json({ connected: false, error: 'Unauthorized' });
+  if (process.env.VERCEL_ENV === 'production') {
+    return res.status(404).json({ connected: false, error: 'Not found' });
+  }
   try {
     const { testEngawaConnection } = require('./engawa-client');
     const result = await testEngawaConnection();
