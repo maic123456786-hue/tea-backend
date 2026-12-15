@@ -178,30 +178,72 @@ async function compressMemory(sessionId) {
 // 核心聊天接口
 app.post('/chat-image', async (req, res) => {
   try {
-    const { sessionId = 1, imageData, mimeType } = req.body || {};
+    const { sessionId = 1, imageData } = req.body || {};
     const numericSessionId = Number(sessionId);
-    if (!Number.isSafeInteger(numericSessionId) || numericSessionId <= 0) return res.status(400).json({ error: '会话编号无效' });
-    if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(mimeType)) return res.status(400).json({ error: '仅支持 JPG、PNG、WEBP 或 GIF 图片' });
-    if (typeof imageData !== 'string' || !imageData.startsWith('data:' + mimeType + ';base64,')) return res.status(400).json({ error: '图片数据格式无效' });
-    const base64 = imageData.split(',')[1] || '';
-    const buffer = Buffer.from(base64, 'base64');
-    if (!buffer.length || buffer.length > 8 * 1024 * 1024) return res.status(413).json({ error: '图片不能超过 8MB' });
-    const { data: session, error: sessionError } = await supabase.from('sessions').select('id').eq('id', numericSessionId).maybeSingle();
+    if (!Number.isSafeInteger(numericSessionId) || numericSessionId <= 0) {
+      return res.status(400).json({ error: '会话编号无效' });
+    }
+    if (typeof imageData !== 'string' || !/^data:(?:image\/[a-z0-9.+-]+|application\/octet-stream);base64,/i.test(imageData)) {
+      return res.status(400).json({ error: '图片数据格式无效' });
+    }
+
+    const buffer = Buffer.from(imageData.slice(imageData.indexOf(',') + 1), 'base64');
+    if (!buffer.length || buffer.length > 8 * 1024 * 1024) {
+      return res.status(413).json({ error: '图片不能超过 8MB' });
+    }
+
+    const { data: session, error: sessionError } = await supabase
+      .from('sessions').select('id').eq('id', numericSessionId).maybeSingle();
     if (sessionError) throw sessionError;
     if (!session) return res.status(404).json({ error: '聊天窗口不存在' });
-    const extension = mimeType === 'image/jpeg' ? 'jpg' : mimeType.split('/')[1];
-    const objectPath = numericSessionId + '/' + require('crypto').randomUUID() + '.' + extension;
-    const { error: uploadError } = await supabase.storage.from('chat-images').upload(objectPath, buffer, { contentType: mimeType, upsert: false, cacheControl: '31536000' });
+
+    // Detect HEIC/HEIF from the file signature because Android gallery apps
+    // may provide an empty or misleading MIME type.
+    const isHeif = buffer.length >= 12 &&
+      buffer.toString('ascii', 4, 8) === 'ftyp' &&
+      /^(heic|heix|hevc|hevx|mif1|msf1)$/i.test(buffer.toString('ascii', 8, 12));
+    let normalizedBuffer = buffer;
+    if (isHeif) {
+      const convertHeic = require('heic-convert');
+      normalizedBuffer = Buffer.from(await convertHeic({
+        buffer,
+        format: 'JPEG',
+        quality: 0.9
+      }));
+    }
+
+    // Decode, orient, resize and normalize on the server so unsupported
+    // browser decoders do not prevent an image from being sent.
+    const sharp = require('sharp');
+    const output = await sharp(normalizedBuffer, {
+      failOn: 'none',
+      limitInputPixels: 40000000
+    })
+      .rotate()
+      .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 78, effort: 4 })
+      .toBuffer();
+
+    const objectPath = numericSessionId + '/' + require('crypto').randomUUID() + '.webp';
+    const { error: uploadError } = await supabase.storage
+      .from('chat-images')
+      .upload(objectPath, output, {
+        contentType: 'image/webp',
+        upsert: false,
+        cacheControl: '31536000'
+      });
     if (uploadError) throw uploadError;
-    const { data: signedData, error: signedError } = await supabase.storage.from('chat-images').createSignedUrl(objectPath, 60 * 60 * 24 * 365);
+
+    const { data: signedData, error: signedError } = await supabase.storage
+      .from('chat-images')
+      .createSignedUrl(objectPath, 60 * 60 * 24 * 365);
     if (signedError) throw signedError;
     return res.json({ imageUrl: signedData.signedUrl, imagePath: objectPath });
   } catch (error) {
-    console.error('聊天图片上传失败:', error);
-    return res.status(500).json({ error: '图片上传失败，请稍后重试' });
+    console.error('聊天图片上传失败:', error?.stack || error);
+    return res.status(422).json({ error: '服务器无法处理这张图片，请尝试重新保存原图或换一张图片' });
   }
 });
-
 app.post('/chat', async (req, res) => {
   const { message, imagePath, sessionId = 1, requestId } = req.body;
   if ((!message || !String(message).trim()) && !imagePath) return res.status(400).json({ error: '请先输入文字或选择图片' });
