@@ -188,4 +188,29 @@ async function runEngawaConversation(messages, model) {
   });
 }
 
-module.exports = { getEngawaTools, runEngawaConversation };
+async function testEngawaConnection() {
+  return withEngawaClient(async (client) => {
+    const available = await client.listTools();
+    const tools = (available.tools || []).map((tool) => ({
+      name: tool.name,
+      required: tool.inputSchema?.required || []
+    }));
+    const poemTool = (available.tools || []).find((tool) => tool.name === 'daily_poem');
+    if (!poemTool) {
+      return { connected: true, tools, poem: null, poemError: 'daily_poem 工具未出现在工具列表中' };
+    }
+    try {
+      const poem = await client.callTool({ name: 'daily_poem', arguments: {} });
+      return {
+        connected: true,
+        tools,
+        poem: poem.structuredContent ?? poem.content ?? poem,
+        poemIsError: Boolean(poem.isError)
+      };
+    } catch (error) {
+      return { connected: true, tools, poem: null, poemError: String(error?.message || error) };
+    }
+  });
+}
+
+module.exports = { getEngawaTools, runEngawaConversation, testEngawaConnection };
