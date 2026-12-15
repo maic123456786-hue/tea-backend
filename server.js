@@ -419,23 +419,45 @@ ${memoryText || '暂无'}`
         `${getBeijingTimeContext()}\n\n[当前窗口的长期记忆]\n${memoryText || '暂无'}`;
     }
 
-    // 5. 调 DeepSeek
-        const response = await fetch('https://api.deepseek.com/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${process.env.DEEPSEEK_API_KEY}`
-      },
-      body: JSON.stringify({
-        model: imagePath || (history || []).some(m => typeof m.content === 'string' && m.content.includes('[[TEA_IMAGE:')) ? 'deepseek-flash' : 'deepseek-v4-pro',
-        messages: messages,
-        temperature: 0.7,
-        thinking: { type: 'enabled' }
-      })
-    });
+    // 5. DeepSeek + Engawa：外部探索只作为补充能力，不改写原有人设。
+    const model = imagePath || (history || []).some(m => typeof m.content === 'string' && m.content.includes('[[TEA_IMAGE:')) ? 'deepseek-flash' : 'deepseek-v4-pro';
+    let data = null;
 
-    if (!response.ok) throw new Error(`DeepSeek 报错: ${response.status}`);
-    const data = await response.json();
+    if (process.env.ENGAWA_SERVICE_URL && process.env.ENGAWA_ACCESS_TOKEN && !imagePath) {
+      messages[0].content += `
+
+【廊檐：你可以偶尔望向外面的世界】
+你拥有一组只读取公开信息的探索工具，可以阅读网页、RSS，查看天象、每日艺术、诗歌、论文和你感兴趣的主题。
+只有当茶茶明确询问外部事实、需要核实新信息，或当前话题确实适合分享一条有意思的发现时才使用；普通闲聊、情绪交流和亲密互动不要调用。
+不要为了展示工具而搜索，不要每轮都查资料，也不要把结果写成新闻播报。把可靠的新发现自然融入你自己的表达，说明信息来自哪里；不确定的内容要明确，不要假装亲自经历了现实事件。
+当前可用工具以只读为主，不要尝试修改订阅或兴趣清单。`;
+      try {
+        const { runEngawaConversation } = require('./engawa-client');
+        data = await runEngawaConversation(messages, model);
+      } catch (engawaError) {
+        console.error('廊檐探索暂不可用，回退普通聊天:', engawaError?.message || engawaError);
+      }
+    }
+
+    // 廊檐未配置或连接失败时，保持原有 DeepSeek 聊天路径。
+    if (!data) {
+      const response = await fetch('https://api.deepseek.com/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${process.env.DEEPSEEK_API_KEY}`
+        },
+        body: JSON.stringify({
+          model,
+          messages: messages,
+          temperature: 0.7,
+          thinking: { type: 'enabled' }
+        })
+      });
+
+      if (!response.ok) throw new Error(`DeepSeek 报错: ${response.status}`);
+      data = await response.json();
+    }
     let reply = data.choices[0].message.content;
 
     // 6. Store one assistant reply per request, even if a retry races with a prior attempt.
