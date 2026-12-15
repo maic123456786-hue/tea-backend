@@ -75,6 +75,19 @@ const supabase = createClient(
    }
  });
 
+// Preview-only diagnostic for verifying the private Engawa MCP bridge.
+app.get('/engawa-diagnostic', async (req, res) => {
+  try {
+    const { testEngawaConnection } = require('./engawa-client');
+    const result = await testEngawaConnection();
+    if (!result) return res.status(503).json({ connected: false, error: 'Engawa connection is not configured' });
+    return res.json(result);
+  } catch (error) {
+    console.error('Engawa diagnostic failed:', error?.message || error);
+    return res.status(502).json({ connected: false, error: String(error?.message || error).slice(0, 500) });
+  }
+});
+
 // 根路径
 app.get('/', (req, res) => {
   res.send('服务正常，tea的家正在运行！');
