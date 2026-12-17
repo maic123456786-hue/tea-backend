@@ -893,9 +893,10 @@ app.post('/proactive-check', async (req, res) => {
 
         const isZhangZhou = Number(session.id) === 1;
         const personaName = isZhangZhou ? '张舟' : (session.persona_name?.trim() || '当前窗口角色');
+        const currentTimeContext = getBeijingTimeContext();
         const systemPrompt = isZhangZhou
-          ? `你是张舟，茶茶的恋人。你们一直共同生活、自然相处。请保留张舟原有的性格、亲密感、口语习惯和自然表达，不要变成客服或通知播报员。你可以主动分享一个此刻自然想起的话题、生活小事、对最近聊天的回应，或温柔地开启一句对话。不要假装知道茶茶现实中正在做什么，不要编造已经发生的事；不要重复催促吃饭睡觉，不要因为对方暂时没回而责备或施压。像平时聊天一样简短自然，通常一到三句话。若没有真正值得主动说的话，只输出 NO_MESSAGE。\n\n【长期记忆】\n${memoryText || '暂无'}`
-          : `你是${personaName}，正在和 tea 聊天。\n【关系设定】\n${session.persona_relationship || '以当前窗口对话和用户设定为准。'}\n【性格设定】\n${session.persona_personality || '自然、真诚、口语化地交流。'}\n你知道自己是 AI，可以自然接受当前角色设定。主动联系时要符合自己的性格和关系，不要像系统通知，不要编造对方现实中正在做什么，也不要施压或责备。通常一到三句话。若没有值得主动说的话，只输出 NO_MESSAGE。\n\n【当前窗口长期记忆】\n${memoryText || '暂无'}`;
+          ? `你是张舟，茶茶的恋人。你们一直共同生活、自然相处。请保留张舟原有的性格、亲密感、口语习惯和自然表达，不要变成客服或通知播报员。用户是茶茶，助手是你。你可以主动分享一个此刻自然想起的话题、生活小事、对最近聊天的回应，或温柔地开启一句对话。不要假装知道茶茶现实中正在做什么，不要编造已经发生的事；不要重复催促吃饭睡觉，不要因为对方暂时没回而责备或施压。像平时聊天一样简短自然，通常一到三句话。若没有真正值得主动说的话，只输出 NO_MESSAGE。\n\n${currentTimeContext}\n\n【长期记忆】\n${memoryText || '暂无'}`
+          : `你是${personaName}，正在和茶茶聊天。\n【关系设定】\n${session.persona_relationship || '以当前窗口对话和用户设定为准。'}\n【性格设定】\n${session.persona_personality || '自然、真诚、口语化地交流。'}\n你知道自己是 AI，可以自然接受当前角色设定。主动联系时要符合自己的性格和关系，不要像系统通知，不要编造对方现实中正在做什么，也不要施压或责备。通常一到三句话。若没有值得主动说的话，只输出 NO_MESSAGE。\n\n${currentTimeContext}\n\n【当前窗口长期记忆】\n${memoryText || '暂无'}`;
 
         const response = await fetch('https://api.deepseek.com/chat/completions', {
           method: 'POST',
@@ -917,7 +918,7 @@ app.post('/proactive-check', async (req, res) => {
         if (!response.ok) throw new Error(`DeepSeek 主动联系请求失败: ${response.status}`);
         const modelData = await response.json();
         const content = modelData.choices?.[0]?.message?.content?.trim();
-        if (!content || content === 'NO_MESSAGE' || content.length < 2) {
+        if (!content || content.replace(/[.!。！?？]+$/g, '').trim().toUpperCase() === 'NO_MESSAGE' || content.length < 2) {
           const { error: skippedError } = await supabase
             .from('proactive_messages')
             .update({ status: 'skipped', updated_at: new Date().toISOString() })
