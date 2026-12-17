@@ -873,7 +873,11 @@ app.post('/proactive-check', async (req, res) => {
             continue;
           }
           const updatedAt = new Date(existing.updated_at || 0).getTime();
-          if (existing.status === 'processing' && Date.now() - updatedAt < 10 * 60 * 1000) {
+          if (
+            (existing.status === 'processing' && Date.now() - updatedAt < 10 * 60 * 1000) ||
+            (existing.status === 'skipped' && Date.now() - updatedAt < 6 * 60 * 60 * 1000) ||
+            (existing.status === 'failed' && Date.now() - updatedAt < 30 * 60 * 1000)
+          ) {
             stats.skipped += 1;
             continue;
           }
