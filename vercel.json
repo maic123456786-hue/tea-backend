@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "schedules": {
+    "tea-proactive-contact": {
+      "schedule": "*/30 * * * *",
+      "timezone": "Asia/Shanghai",
+      "path": "/proactive-check",
+      "requestMethod": "POST"
+    }
+  }
+}
