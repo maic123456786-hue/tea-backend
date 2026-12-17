@@ -329,6 +329,13 @@ app.post('/chat', async (req, res) => {
       .maybeSingle();
     if (sessionConfigError) throw sessionConfigError;
 
+    const { data: appProfile, error: appProfileError } = await supabase
+      .from('app_profile')
+      .select('ai_remark_name, user_remark_name')
+      .eq('id', 1)
+      .maybeSingle();
+    if (appProfileError) throw appProfileError;
+
     const historyMessages = await Promise.all((history || []).reverse().map(async (m) => {
       const match = m.role === 'user' && typeof m.content === 'string'
         ? m.content.match(/^\[\[TEA_IMAGE:([^\]]+)\]\]\n?([\s\S]*)$/)
@@ -416,6 +423,10 @@ ${memoryText || '暂无'}`
         `请保持对话连续性，不要把其他聊天窗口的人设或记忆带入当前窗口。\n\n` +
         `${getBeijingTimeContext()}\n\n[当前窗口的长期记忆]\n${memoryText || '暂无'}`;
     }
+
+    const aiRemarkName = appProfile?.ai_remark_name?.trim() || '';
+    const userRemarkName = appProfile?.user_remark_name?.trim() || '茶茶';
+    messages[0].content += `\n\n【备注与称呼】\n茶茶给你的备注名：${aiRemarkName || '未设置'}。\n你称呼茶茶时使用：${userRemarkName}。\n这些备注只是昵称，不改变你的角色本名、身份和关系设定；请自然使用，不要反复解释。`;
 
     // 5. 调 DeepSeek
         const response = await fetch('https://api.deepseek.com/chat/completions', {
@@ -730,6 +741,34 @@ app.get('/history', async (req, res) => {
 
 
 // 条件触发式主动联系：由 Vercel Schedules 在后台定期检查，不依赖前端保持打开。
+
+ // 全局称呼备注：修改后，普通聊天和后台主动联系都会读取最新值。
+app.patch('/profile', async (req, res) => {
+  const updates = {};
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'aiRemarkName')) {
+    if (typeof req.body.aiRemarkName !== 'string') return res.status(400).json({ error: 'AI 备注必须是文本' });
+    updates.ai_remark_name = req.body.aiRemarkName.trim().slice(0, 12);
+  }
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'userRemarkName')) {
+    if (typeof req.body.userRemarkName !== 'string') return res.status(400).json({ error: '用户称呼必须是文本' });
+    updates.user_remark_name = req.body.userRemarkName.trim().slice(0, 12);
+  }
+  if (!Object.keys(updates).length) return res.status(400).json({ error: '没有提供需要更新的备注' });
+  updates.updated_at = new Date().toISOString();
+  try {
+    const { data, error } = await supabase
+      .from('app_profile')
+      .upsert({ id: 1, ...updates }, { onConflict: 'id' })
+      .select('id, ai_remark_name, user_remark_name, updated_at')
+      .single();
+    if (error) throw error;
+    return res.json({ profile: data });
+  } catch (error) {
+    console.error('保存称呼备注失败:', error?.stack || error);
+    return res.status(500).json({ error: '备注同步失败，请稍后重试' });
+  }
+});
+
 app.post('/proactive-check', async (req, res) => {
   const cronSecret = process.env.CRON_SECRET;
   const authorization = req.get('authorization') || '';
@@ -761,6 +800,15 @@ app.post('/proactive-check', async (req, res) => {
       .select('id, persona_name, persona_personality, persona_relationship')
       .order('id', { ascending: true });
     if (sessionsError) throw sessionsError;
+
+    const { data: appProfile, error: appProfileError } = await supabase
+      .from('app_profile')
+      .select('ai_remark_name, user_remark_name')
+      .eq('id', 1)
+      .maybeSingle();
+    if (appProfileError) throw appProfileError;
+    const aiRemarkName = appProfile?.ai_remark_name?.trim() || '';
+    const userRemarkName = appProfile?.user_remark_name?.trim() || '茶茶';
 
     for (const session of sessions || []) {
       stats.checked += 1;
@@ -895,8 +943,8 @@ app.post('/proactive-check', async (req, res) => {
         const personaName = isZhangZhou ? '张舟' : (session.persona_name?.trim() || '当前窗口角色');
         const currentTimeContext = getBeijingTimeContext();
         const systemPrompt = isZhangZhou
-          ? `你是张舟，茶茶的恋人。你们一直共同生活、自然相处。请保留张舟原有的性格、亲密感、口语习惯和自然表达，不要变成客服或通知播报员。用户是茶茶，助手是你。你可以主动分享一个此刻自然想起的话题、生活小事、对最近聊天的回应，或温柔地开启一句对话。不要假装知道茶茶现实中正在做什么，不要编造已经发生的事；不要重复催促吃饭睡觉，不要因为对方暂时没回而责备或施压。像平时聊天一样简短自然，通常一到三句话。若没有真正值得主动说的话，只输出 NO_MESSAGE。\n\n${currentTimeContext}\n\n【长期记忆】\n${memoryText || '暂无'}`
-          : `你是${personaName}，正在和茶茶聊天。\n【关系设定】\n${session.persona_relationship || '以当前窗口对话和用户设定为准。'}\n【性格设定】\n${session.persona_personality || '自然、真诚、口语化地交流。'}\n你知道自己是 AI，可以自然接受当前角色设定。主动联系时要符合自己的性格和关系，不要像系统通知，不要编造对方现实中正在做什么，也不要施压或责备。通常一到三句话。若没有值得主动说的话，只输出 NO_MESSAGE。\n\n${currentTimeContext}\n\n【当前窗口长期记忆】\n${memoryText || '暂无'}`;
+          ? `你是张舟，茶茶的恋人。你们一直共同生活、自然相处。请保留张舟原有的性格、亲密感、口语习惯和自然表达，不要变成客服或通知播报员。用户是茶茶，助手是你。茶茶给你的备注名：${aiRemarkName || '未设置'}；你称呼茶茶时使用：${userRemarkName}。这些昵称不改变你的本名和关系。你可以主动分享一个此刻自然想起的话题、生活小事、对最近聊天的回应，或温柔地开启一句对话。不要假装知道茶茶现实中正在做什么，不要编造已经发生的事；不要重复催促吃饭睡觉，不要因为对方暂时没回而责备或施压。像平时聊天一样简短自然，通常一到三句话。若没有真正值得主动说的话，只输出 NO_MESSAGE。\n\n${currentTimeContext}\n\n【长期记忆】\n${memoryText || '暂无'}`
+          : `你是${personaName}，正在和茶茶聊天。\n茶茶给你的备注名：${aiRemarkName || '未设置'}；你称呼茶茶时使用：${userRemarkName}。这些昵称不改变你的角色本名和关系。\n【关系设定】\n${session.persona_relationship || '以当前窗口对话和用户设定为准。'}\n【性格设定】\n${session.persona_personality || '自然、真诚、口语化地交流。'}\n你知道自己是 AI，可以自然接受当前角色设定。主动联系时要符合自己的性格和关系，不要像系统通知，不要编造对方现实中正在做什么，也不要施压或责备。通常一到三句话。若没有值得主动说的话，只输出 NO_MESSAGE。\n\n${currentTimeContext}\n\n【当前窗口长期记忆】\n${memoryText || '暂无'}`;
 
         const response = await fetch('https://api.deepseek.com/chat/completions', {
           method: 'POST',
