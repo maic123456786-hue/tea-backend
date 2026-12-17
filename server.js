@@ -329,6 +329,13 @@ app.post('/chat', async (req, res) => {
       .maybeSingle();
     if (sessionConfigError) throw sessionConfigError;
 
+    const { data: appProfile, error: appProfileError } = await supabase
+      .from('app_profile')
+      .select('ai_remark_name, user_remark_name')
+      .eq('id', 1)
+      .maybeSingle();
+    if (appProfileError) throw appProfileError;
+
     const historyMessages = await Promise.all((history || []).reverse().map(async (m) => {
       const match = m.role === 'user' && typeof m.content === 'string'
         ? m.content.match(/^\[\[TEA_IMAGE:([^\]]+)\]\]\n?([\s\S]*)$/)
@@ -416,6 +423,10 @@ ${memoryText || '暂无'}`
         `请保持对话连续性，不要把其他聊天窗口的人设或记忆带入当前窗口。\n\n` +
         `${getBeijingTimeContext()}\n\n[当前窗口的长期记忆]\n${memoryText || '暂无'}`;
     }
+
+    const aiRemarkName = appProfile?.ai_remark_name?.trim() || '';
+    const userRemarkName = appProfile?.user_remark_name?.trim() || '茶茶';
+    messages[0].content += `\n\n【备注与称呼】\n茶茶给你的备注名：${aiRemarkName || '未设置'}。\n你称呼茶茶时使用：${userRemarkName}。\n这些备注只是昵称，不改变你的角色本名、身份和关系设定；请自然使用，不要反复解释。`;
 
     // 5. 调 DeepSeek
         const response = await fetch('https://api.deepseek.com/chat/completions', {
@@ -725,6 +736,290 @@ app.get('/history', async (req, res) => {
 
   } catch (e) {
     res.status(500).json({ error: '获取历史失败' });
+  }
+});
+
+
+// 条件触发式主动联系：由 Vercel Schedules 在后台定期检查，不依赖前端保持打开。
+
+ // 全局称呼备注：修改后，普通聊天和后台主动联系都会读取最新值。
+app.patch('/profile', async (req, res) => {
+  const updates = {};
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'aiRemarkName')) {
+    if (typeof req.body.aiRemarkName !== 'string') return res.status(400).json({ error: 'AI 备注必须是文本' });
+    updates.ai_remark_name = req.body.aiRemarkName.trim().slice(0, 12);
+  }
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'userRemarkName')) {
+    if (typeof req.body.userRemarkName !== 'string') return res.status(400).json({ error: '用户称呼必须是文本' });
+    updates.user_remark_name = req.body.userRemarkName.trim().slice(0, 12);
+  }
+  if (!Object.keys(updates).length) return res.status(400).json({ error: '没有提供需要更新的备注' });
+  updates.updated_at = new Date().toISOString();
+  try {
+    const { data, error } = await supabase
+      .from('app_profile')
+      .upsert({ id: 1, ...updates }, { onConflict: 'id' })
+      .select('id, ai_remark_name, user_remark_name, updated_at')
+      .single();
+    if (error) throw error;
+    return res.json({ profile: data });
+  } catch (error) {
+    console.error('保存称呼备注失败:', error?.stack || error);
+    return res.status(500).json({ error: '备注同步失败，请稍后重试' });
+  }
+});
+
+app.post('/proactive-check', async (req, res) => {
+  const cronSecret = process.env.CRON_SECRET;
+  const authorization = req.get('authorization') || '';
+  if (!cronSecret || authorization !== `Bearer ${cronSecret}`) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(new Date());
+  const part = (name) => parts.find((item) => item.type === name)?.value || '';
+  const localDay = `${part('year')}-${part('month')}-${part('day')}`;
+  const beijingHour = Number(part('hour'));
+
+  // 安静时段：22:00–09:00。避免深夜主动打扰。
+  if (beijingHour < 9 || beijingHour >= 22) {
+    return res.json({ ok: true, skipped: 'quiet-hours' });
+  }
+
+  const stats = { checked: 0, sent: 0, skipped: 0, failed: 0 };
+  try {
+    const { data: sessions, error: sessionsError } = await supabase
+      .from('sessions')
+      .select('id, persona_name, persona_personality, persona_relationship')
+      .order('id', { ascending: true });
+    if (sessionsError) throw sessionsError;
+
+    const { data: appProfile, error: appProfileError } = await supabase
+      .from('app_profile')
+      .select('ai_remark_name, user_remark_name')
+      .eq('id', 1)
+      .maybeSingle();
+    if (appProfileError) throw appProfileError;
+    const aiRemarkName = appProfile?.ai_remark_name?.trim() || '';
+    const userRemarkName = appProfile?.user_remark_name?.trim() || '茶茶';
+
+    for (const session of sessions || []) {
+      stats.checked += 1;
+      let reservationId = null;
+      try {
+        const { data: recentMessages, error: historyError } = await supabase
+          .from('messages')
+          .select('id, role, content, created_at')
+          .eq('session_id', session.id)
+          .eq('visible', true)
+          .order('created_at', { ascending: false })
+          .limit(12);
+        if (historyError) throw historyError;
+        if (!recentMessages?.length) {
+          stats.skipped += 1;
+          continue;
+        }
+
+        const lastActivity = new Date(recentMessages[0].created_at).getTime();
+        if (!Number.isFinite(lastActivity) || Date.now() - lastActivity < 2 * 60 * 60 * 1000) {
+          stats.skipped += 1;
+          continue;
+        }
+
+        const cooldownSince = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const { data: recentProactive, error: cooldownError } = await supabase
+          .from('proactive_messages')
+          .select('id')
+          .eq('session_id', session.id)
+          .eq('status', 'sent')
+          .gte('created_at', cooldownSince)
+          .limit(1);
+        if (cooldownError) throw cooldownError;
+        if (recentProactive?.length) {
+          stats.skipped += 1;
+          continue;
+        }
+
+        const crypto = require('crypto');
+        const newRequestId = crypto.randomUUID();
+        const { data: inserted, error: reserveError } = await supabase
+          .from('proactive_messages')
+          .insert({
+            session_id: session.id,
+            local_day: localDay,
+            request_id: newRequestId,
+            status: 'processing'
+          })
+          .select('id, request_id')
+          .maybeSingle();
+
+        if (reserveError?.code === '23505') {
+          const { data: existing, error: existingError } = await supabase
+            .from('proactive_messages')
+            .select('id, request_id, status, updated_at')
+            .eq('session_id', session.id)
+            .eq('local_day', localDay)
+            .maybeSingle();
+          if (existingError) throw existingError;
+          if (!existing || existing.status === 'sent') {
+            stats.skipped += 1;
+            continue;
+          }
+          const updatedAt = new Date(existing.updated_at || 0).getTime();
+          if (
+            (existing.status === 'processing' && Date.now() - updatedAt < 10 * 60 * 1000) ||
+            (existing.status === 'skipped' && Date.now() - updatedAt < 6 * 60 * 60 * 1000) ||
+            (existing.status === 'failed' && Date.now() - updatedAt < 30 * 60 * 1000)
+          ) {
+            stats.skipped += 1;
+            continue;
+          }
+          const { error: reclaimError } = await supabase
+            .from('proactive_messages')
+            .update({ status: 'processing', content: null, updated_at: new Date().toISOString() })
+            .eq('id', existing.id);
+          if (reclaimError) throw reclaimError;
+          reservationId = existing.id;
+        } else if (reserveError) {
+          throw reserveError;
+        } else {
+          reservationId = inserted.id;
+        }
+
+        const { data: reservation, error: reservationError } = await supabase
+          .from('proactive_messages')
+          .select('id, request_id')
+          .eq('id', reservationId)
+          .single();
+        if (reservationError) throw reservationError;
+
+        // Recover safely if a previous run inserted the chat message but stopped before updating its log.
+        const { data: alreadyInserted, error: duplicateCheckError } = await supabase
+          .from('messages')
+          .select('id, content')
+          .eq('session_id', session.id)
+          .eq('request_id', reservation.request_id)
+          .eq('role', 'assistant')
+          .maybeSingle();
+        if (duplicateCheckError) throw duplicateCheckError;
+        if (alreadyInserted) {
+          const { error: recoverError } = await supabase
+            .from('proactive_messages')
+            .update({
+              status: 'sent',
+              content: alreadyInserted.content,
+              message_id: alreadyInserted.id,
+              updated_at: new Date().toISOString()
+            })
+            .eq('id', reservationId);
+          if (recoverError) throw recoverError;
+          stats.sent += 1;
+          continue;
+        }
+
+        const { data: memories, error: memoriesError } = await supabase
+          .from('memories')
+          .select('summary, timestamp')
+          .eq('session_id', session.id)
+          .order('timestamp', { ascending: false })
+          .limit(20);
+        if (memoriesError) throw memoriesError;
+
+        const memoryText = (memories || [])
+          .filter((item) => typeof item.summary === 'string' && item.summary.trim())
+          .reverse()
+          .map((item) => item.summary.trim())
+          .join('\n');
+
+        const recentHistory = [...recentMessages].reverse().map((item) => ({
+          role: item.role,
+          content: item.content
+        }));
+
+        const isZhangZhou = Number(session.id) === 1;
+        const personaName = isZhangZhou ? '张舟' : (session.persona_name?.trim() || '当前窗口角色');
+        const currentTimeContext = getBeijingTimeContext();
+        const systemPrompt = isZhangZhou
+          ? `你是张舟，茶茶的恋人。你们一直共同生活、自然相处。请保留张舟原有的性格、亲密感、口语习惯和自然表达，不要变成客服或通知播报员。用户是茶茶，助手是你。茶茶给你的备注名：${aiRemarkName || '未设置'}；你称呼茶茶时使用：${userRemarkName}。这些昵称不改变你的本名和关系。你可以主动分享一个此刻自然想起的话题、生活小事、对最近聊天的回应，或温柔地开启一句对话。不要假装知道茶茶现实中正在做什么，不要编造已经发生的事；不要重复催促吃饭睡觉，不要因为对方暂时没回而责备或施压。像平时聊天一样简短自然，通常一到三句话。若没有真正值得主动说的话，只输出 NO_MESSAGE。\n\n${currentTimeContext}\n\n【长期记忆】\n${memoryText || '暂无'}`
+          : `你是${personaName}，正在和茶茶聊天。\n茶茶给你的备注名：${aiRemarkName || '未设置'}；你称呼茶茶时使用：${userRemarkName}。这些昵称不改变你的角色本名和关系。\n【关系设定】\n${session.persona_relationship || '以当前窗口对话和用户设定为准。'}\n【性格设定】\n${session.persona_personality || '自然、真诚、口语化地交流。'}\n你知道自己是 AI，可以自然接受当前角色设定。主动联系时要符合自己的性格和关系，不要像系统通知，不要编造对方现实中正在做什么，也不要施压或责备。通常一到三句话。若没有值得主动说的话，只输出 NO_MESSAGE。\n\n${currentTimeContext}\n\n【当前窗口长期记忆】\n${memoryText || '暂无'}`;
+
+        const response = await fetch('https://api.deepseek.com/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${process.env.DEEPSEEK_API_KEY}`
+          },
+          body: JSON.stringify({
+            model: 'deepseek-chat',
+            messages: [
+              { role: 'system', content: systemPrompt },
+              ...recentHistory,
+              { role: 'user', content: '现在已经有一段时间没有新消息了。请判断是否有自然、真诚、值得主动发出的一句话。不要解释判断过程，只输出消息正文；如果不适合主动联系，只输出 NO_MESSAGE。' }
+            ],
+            temperature: 0.8,
+            max_tokens: 220
+          })
+        });
+        if (!response.ok) throw new Error(`DeepSeek 主动联系请求失败: ${response.status}`);
+        const modelData = await response.json();
+        const content = modelData.choices?.[0]?.message?.content?.trim();
+        if (!content || content.replace(/[.!。！?？]+$/g, '').trim().toUpperCase() === 'NO_MESSAGE' || content.length < 2) {
+          const { error: skippedError } = await supabase
+            .from('proactive_messages')
+            .update({ status: 'skipped', updated_at: new Date().toISOString() })
+            .eq('id', reservationId);
+          if (skippedError) throw skippedError;
+          stats.skipped += 1;
+          continue;
+        }
+
+        const { data: savedMessage, error: messageInsertError } = await supabase
+          .from('messages')
+          .insert({
+            session_id: session.id,
+            request_id: reservation.request_id,
+            role: 'assistant',
+            content,
+            visible: true
+          })
+          .select('id')
+          .single();
+        if (messageInsertError) throw messageInsertError;
+
+        const { error: markSentError } = await supabase
+          .from('proactive_messages')
+          .update({
+            status: 'sent',
+            content,
+            message_id: savedMessage.id,
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', reservationId);
+        if (markSentError) throw markSentError;
+
+        stats.sent += 1;
+      } catch (sessionError) {
+        if (reservationId) {
+          await supabase.from('proactive_messages')
+            .update({ status: 'failed', updated_at: new Date().toISOString() })
+            .eq('id', reservationId);
+        }
+        stats.failed += 1;
+        console.error('主动联系窗口处理失败:', session.id, sessionError?.stack || sessionError);
+      }
+    }
+
+    return res.json({ ok: true, ...stats });
+  } catch (error) {
+    console.error('主动联系检查失败:', error?.stack || error);
+    return res.status(500).json({ error: '主动联系检查失败' });
   }
 });
 
