@@ -310,7 +310,7 @@ app.post('/chat', async (req, res) => {
     // 3. 拉最近的可见消息
     const { data: history } = await supabase
       .from('messages')
-      .select('role, content')
+      .select('role, content, created_at')
       .eq('session_id', sessionId)
       .eq('visible', true)
       .order('created_at', { ascending: false })
@@ -331,7 +331,7 @@ app.post('/chat', async (req, res) => {
 
     const { data: appProfile, error: appProfileError } = await supabase
       .from('app_profile')
-      .select('ai_remark_name, user_remark_name')
+      .select('ai_remark_name, user_remark_name, ai_remark_updated_at')
       .eq('id', 1)
       .maybeSingle();
     if (appProfileError) throw appProfileError;
@@ -426,7 +426,10 @@ ${memoryText || '暂无'}`
 
     const aiRemarkName = appProfile?.ai_remark_name?.trim() || '';
     const userRemarkName = appProfile?.user_remark_name?.trim() || '茶茶';
-    messages[0].content += `\n\n【备注与称呼】\n茶茶给你的备注名：${aiRemarkName || '未设置'}。\n你称呼茶茶时使用：${userRemarkName}。\n【备注昵称规则】茶茶给你的备注名“${aiRemarkName || '未设置'}”指的就是你本人张舟，不是另一个角色；当茶茶用这个昵称叫你时，要立即理解为在叫你，不要表现得陌生、疑惑或纠正她。若茶茶刚刚告诉你或修改了这个备注，在合适的语境里自然回应一次，表达你听见并接受了这个称呼；之后无需每句话都重复，也不要刻意自称这个备注名。你仍然知道自己的本名是张舟。茶茶希望你称呼她为“${userRemarkName}”，在自然的称呼场景中使用，不要机械地每句都加称呼。`;
+    const lastAssistantMessage = (history || []).find((item) => item.role === 'assistant');
+    const aiRemarkUpdatedAt = appProfile?.ai_remark_updated_at ? new Date(appProfile.ai_remark_updated_at).getTime() : 0;
+    const needsRemarkReaction = Boolean(aiRemarkUpdatedAt && (!lastAssistantMessage || new Date(lastAssistantMessage.created_at).getTime() < aiRemarkUpdatedAt));
+    messages[0].content += `\n\n【茶茶给你的备注】\n当前备注是：“${aiRemarkName || '未设置'}”。这只是茶茶给你设置的一个备注/小标签，可能是可爱、搞怪、吐槽或带有情绪的小玩笑；它不改变你的本名、人格或你们的关系，也不要求你把它当成正式名字或每句话都用它自称。茶茶直接用这个备注叫你时，结合上下文理解是在叫你即可。${needsRemarkReaction ? '【这次有一条新的备注变化尚未回应】茶茶刚刚修改了给你的备注。请留意新备注本身的措辞和语气，并结合你们最近的聊天，自然地表达一点真实反应：可以觉得可爱、好笑、意外，轻轻吐槽，或好奇茶茶是不是在逗你、闹脾气；这些都只是可能性，不要武断认定她的动机，也不要过度解读。像恋人日常聊天一样顺势接住这件小事，回应一次即可，不要把它变成正式仪式或长篇分析。' : '备注没有新的待回应变化，不要无缘无故重新提起备注。'}\n你称呼茶茶时使用“${userRemarkName}”，自然使用即可，不要机械地每句都加称呼。`;
 
     // 5. 调 DeepSeek
         const response = await fetch('https://api.deepseek.com/chat/completions', {
@@ -756,10 +759,21 @@ app.patch('/profile', async (req, res) => {
   if (!Object.keys(updates).length) return res.status(400).json({ error: '没有提供需要更新的备注' });
   updates.updated_at = new Date().toISOString();
   try {
+    if (Object.prototype.hasOwnProperty.call(updates, 'ai_remark_name')) {
+      const { data: currentProfile, error: currentProfileError } = await supabase
+        .from('app_profile')
+        .select('ai_remark_name')
+        .eq('id', 1)
+        .maybeSingle();
+      if (currentProfileError) throw currentProfileError;
+      if ((currentProfile?.ai_remark_name || '') !== updates.ai_remark_name) {
+        updates.ai_remark_updated_at = updates.updated_at;
+      }
+    }
     const { data, error } = await supabase
       .from('app_profile')
       .upsert({ id: 1, ...updates }, { onConflict: 'id' })
-      .select('id, ai_remark_name, user_remark_name, updated_at')
+      .select('id, ai_remark_name, user_remark_name, updated_at, ai_remark_updated_at')
       .single();
     if (error) throw error;
     return res.json({ profile: data });
