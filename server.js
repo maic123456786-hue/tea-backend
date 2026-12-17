@@ -1,5 +1,6 @@
 const express = require('express');
 const { createClient } = require('@supabase/supabase-js');
+const webpush = require('web-push');
 
 const app = express();
 const cors = require('cors');
@@ -34,6 +35,50 @@ const supabase = createClient(
   process.env.SUPABASEURL,
   process.env.SUPABASEKEY
 );
+
+const pushConfigured = Boolean(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY);
+if (pushConfigured) {
+  webpush.setVapidDetails(
+    process.env.VAPID_SUBJECT || 'https://tea-app-omega.vercel.app',
+    process.env.VAPID_PUBLIC_KEY,
+    process.env.VAPID_PRIVATE_KEY
+  );
+}
+
+async function sendWebPushToAll(payload) {
+  if (!pushConfigured) {
+    console.log('[push] skipped: VAPID keys are not configured');
+    return { sent: 0, failed: 0 };
+  }
+  const { data: subscriptions, error } = await supabase
+    .from('push_subscriptions')
+    .select('endpoint, p256dh, auth');
+  if (error) {
+    console.error('[push] failed to load subscriptions:', error.message);
+    return { sent: 0, failed: 1 };
+  }
+
+  let sent = 0;
+  let failed = 0;
+  await Promise.all((subscriptions || []).map(async (item) => {
+    const subscription = {
+      endpoint: item.endpoint,
+      keys: { p256dh: item.p256dh, auth: item.auth }
+    };
+    try {
+      await webpush.sendNotification(subscription, JSON.stringify(payload), { TTL: 3600 });
+      sent += 1;
+    } catch (pushError) {
+      failed += 1;
+      if (pushError.statusCode === 404 || pushError.statusCode === 410) {
+        await supabase.from('push_subscriptions').delete().eq('endpoint', item.endpoint);
+      } else {
+        console.error('[push] delivery failed:', pushError.statusCode || 'unknown');
+      }
+    }
+  }));
+  return { sent, failed };
+}
 
 
  // Avatar image normalization runs server-side so mobile browser decoder quirks
@@ -783,6 +828,52 @@ app.patch('/profile', async (req, res) => {
   }
 });
 
+app.get('/push-config', (req, res) => {
+  res.json({
+    enabled: pushConfigured,
+    publicKey: pushConfigured ? process.env.VAPID_PUBLIC_KEY : null
+  });
+});
+
+app.post('/push-subscriptions', async (req, res) => {
+  if (!pushConfigured) return res.status(503).json({ error: '手机推送暂未配置' });
+  const subscription = req.body?.subscription;
+  const endpoint = subscription?.endpoint;
+  const p256dh = subscription?.keys?.p256dh;
+  const auth = subscription?.keys?.auth;
+  if (
+    typeof endpoint !== 'string' || !endpoint.startsWith('https://') || endpoint.length > 4096 ||
+    typeof p256dh !== 'string' || typeof auth !== 'string'
+  ) {
+    return res.status(400).json({ error: '推送订阅信息无效' });
+  }
+  try {
+    const { error } = await supabase.from('push_subscriptions').upsert({
+      endpoint, p256dh, auth, updated_at: new Date().toISOString()
+    }, { onConflict: 'endpoint' });
+    if (error) throw error;
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error('[push] subscription save failed:', error?.message || error);
+    return res.status(500).json({ error: '保存手机推送设置失败' });
+  }
+});
+
+app.delete('/push-subscriptions', async (req, res) => {
+  const endpoint = req.body?.endpoint;
+  if (typeof endpoint !== 'string' || !endpoint.startsWith('https://') || endpoint.length > 4096) {
+    return res.status(400).json({ error: '推送订阅地址无效' });
+  }
+  try {
+    const { error } = await supabase.from('push_subscriptions').delete().eq('endpoint', endpoint);
+    if (error) throw error;
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error('[push] subscription delete failed:', error?.message || error);
+    return res.status(500).json({ error: '关闭手机推送失败' });
+  }
+});
+
 app.post('/proactive-check', async (req, res) => {
   const cronSecret = process.env.CRON_SECRET;
   const authorization = req.get('authorization') || '';
@@ -1020,6 +1111,17 @@ app.post('/proactive-check', async (req, res) => {
         if (markSentError) throw markSentError;
 
         stats.sent += 1;
+        const pushResult = await sendWebPushToAll({
+          title: personaName || '茶窝',
+          body: content.length > 160 ? content.slice(0, 157) + '…' : content,
+          sessionId: Number(session.id),
+          url: `/?session=${encodeURIComponent(String(session.id))}`
+        });
+        console.log('[push] proactive notification result', {
+          sessionId: Number(session.id),
+          sent: pushResult.sent,
+          failed: pushResult.failed
+        });
       } catch (sessionError) {
         if (reservationId) {
           await supabase.from('proactive_messages')
