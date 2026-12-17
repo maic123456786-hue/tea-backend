@@ -790,6 +790,7 @@ app.post('/proactive-check', async (req, res) => {
 
   // 安静时段：22:00–09:00。避免深夜主动打扰。
   if (beijingHour < 9 || beijingHour >= 22) {
+    console.log('[proactive-check] skipped quiet-hours', { localDay, beijingHour });
     return res.json({ ok: true, skipped: 'quiet-hours' });
   }
 
@@ -1016,6 +1017,7 @@ app.post('/proactive-check', async (req, res) => {
       }
     }
 
+    console.log('[proactive-check] completed', { localDay, ...stats });
     return res.json({ ok: true, ...stats });
   } catch (error) {
     console.error('主动联系检查失败:', error?.stack || error);
