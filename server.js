@@ -395,10 +395,10 @@ app.post('/chat', async (req, res) => {
     const historyMessages = await Promise.all((history || []).reverse().map(async (m) => {
       const timeAnnotation = getMessageTimeAnnotation(m.created_at);
       const match = m.role === 'user' && typeof m.content === 'string'
-        ? m.content.match(/^\\[\\[TEA_IMAGE:([^\\]]+)\\]\\]\\n?([\\s\\S]*)$/)
+        ? m.content.match(/^\[\[TEA_IMAGE:([^\]]+)\]\]\n?([\s\S]*)$/)
         : null;
       if (!match) {
-        return { role: m.role, content: `${timeAnnotation}\\n${m.content || ''}` };
+        return { role: m.role, content: \`${timeAnnotation}\n\${m.content || ''}\` };
       }
       const { data: signed, error: signError } = await supabase.storage.from('chat-images').createSignedUrl(match[1], 60 * 60 * 24 * 365);
       if (signError) throw signError;
