@@ -398,7 +398,7 @@ app.post('/chat', async (req, res) => {
         ? m.content.match(/^\[\[TEA_IMAGE:([^\]]+)\]\]\n?([\s\S]*)$/)
         : null;
       if (!match) {
-        return { role: m.role, content: \`${timeAnnotation}\n\${m.content || ''}\` };
+        return { role: m.role, content: timeAnnotation + '\n' + (m.content || '') };
       }
       const { data: signed, error: signError } = await supabase.storage.from('chat-images').createSignedUrl(match[1], 60 * 60 * 24 * 365);
       if (signError) throw signError;
