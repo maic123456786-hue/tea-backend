@@ -9,25 +9,36 @@ app.use(express.json({ limit: '12mb' }));
 
 function getBeijingTimeContext() {
   const now = new Date();
-
   const dateTime = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-    weekday: 'long',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
+    year: 'numeric', month: 'long', day: 'numeric', weekday: 'long',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
   }).format(now);
 
   return `【当前现实时间】
 中国北京时间：${dateTime}
 请以这个时间为准理解今天、昨天、明天、早上、晚上等表达。
 不要把系统运行环境的时区当成北京时间。
-如果用户问当前时间，可以自然地直接回答；
-如果话题与时间无关，不必刻意提及时间。`;
+时间措辞必须服从每条消息附带的时间戳：只有相隔很短（通常几分钟）才能说“刚刚”；跨过北京时间 00:00 后，前一天的事情应称为“昨天/昨晚/前一天”，不能称为“刚刚”或“今天”。相隔数小时应使用“之前/几个小时前”等准确表达，不要把上下文相邻误认为时间紧挨着。
+如果时间戳显示日期已经变化，必须优先尊重日期变化，不得用“刚刚”弱化已经过去的时间。
+如果用户问当前时间，可以自然地直接回答；如果话题与时间无关，不必刻意提及时间。`;
+}
+
+function getMessageTimeAnnotation(createdAt, now = new Date()) {
+  const timestamp = new Date(createdAt).getTime();
+  if (!Number.isFinite(timestamp)) return '[消息时间未知]';
+  const formatted = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'long',
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  }).format(new Date(timestamp));
+  const elapsedMinutes = Math.floor(Math.max(0, now.getTime() - timestamp) / 60000);
+  let elapsedText;
+  if (elapsedMinutes < 1) elapsedText = '不到1分钟';
+  else if (elapsedMinutes < 60) elapsedText = `约${elapsedMinutes}分钟`;
+  else if (elapsedMinutes < 1440) elapsedText = `约${Math.floor(elapsedMinutes / 60)}小时`;
+  else elapsedText = `约${Math.floor(elapsedMinutes / 1440)}天`;
+  return `[消息时间：中国北京时间 ${formatted}；距当前约${elapsedText}]`;
 }
 
 
@@ -382,13 +393,16 @@ app.post('/chat', async (req, res) => {
     if (appProfileError) throw appProfileError;
 
     const historyMessages = await Promise.all((history || []).reverse().map(async (m) => {
+      const timeAnnotation = getMessageTimeAnnotation(m.created_at);
       const match = m.role === 'user' && typeof m.content === 'string'
-        ? m.content.match(/^\[\[TEA_IMAGE:([^\]]+)\]\]\n?([\s\S]*)$/)
+        ? m.content.match(/^\\[\\[TEA_IMAGE:([^\\]]+)\\]\\]\\n?([\\s\\S]*)$/)
         : null;
-      if (!match) return { role: m.role, content: m.content };
+      if (!match) {
+        return { role: m.role, content: `${timeAnnotation}\\n${m.content || ''}` };
+      }
       const { data: signed, error: signError } = await supabase.storage.from('chat-images').createSignedUrl(match[1], 60 * 60 * 24 * 365);
       if (signError) throw signError;
-      const parts = [];
+      const parts = [{ type: 'text', text: timeAnnotation }];
       if (match[2]?.trim()) parts.push({ type: 'text', text: match[2].trim() });
       parts.push({ type: 'image_url', image_url: { url: signed.signedUrl, detail: 'auto' } });
       return { role: m.role, content: parts };
