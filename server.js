@@ -34,7 +34,7 @@ function getMessageTimeContext(history) {
           hour: '2-digit', minute: '2-digit', hour12: false,
         }).format(new Date(timestamp))
       : '时间未知';
-    const speaker = message.role === 'user' ? '茶茶' : '张舟';
+    const speaker = message.role === 'user' ? '茶茶' : '当前窗口角色';
     return `第${index + 1}条（${speaker}）：${formatted}`;
   }).join('\\n');
 }
