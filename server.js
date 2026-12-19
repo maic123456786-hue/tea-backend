@@ -395,7 +395,7 @@ app.post('/chat', async (req, res) => {
     const messageTimeContext = getMessageTimeContext(chronologicalHistory);
     const historyMessages = await Promise.all(chronologicalHistory.map(async (m) => {
       const match = m.role === 'user' && typeof m.content === 'string'
-        ? m.content.match(/^\\[\\[TEA_IMAGE:([^\\]]+)\\]\\]\\n?([\\s\\S]*)$/)
+        ? m.content.match(/^\[\[TEA_IMAGE:([^\]]+)\]\]\n?([\s\S]*)$/)
         : null;
       if (!match) return { role: m.role, content: m.content || '' };
       const { data: signed, error: signError } = await supabase.storage.from('chat-images').createSignedUrl(match[1], 60 * 60 * 24 * 365);
