@@ -24,21 +24,19 @@ function getBeijingTimeContext() {
 如果用户问当前时间，可以自然地直接回答；如果话题与时间无关，不必刻意提及时间。`;
 }
 
-function getMessageTimeAnnotation(createdAt, now = new Date()) {
-  const timestamp = new Date(createdAt).getTime();
-  if (!Number.isFinite(timestamp)) return '[消息时间未知]';
-  const formatted = new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'long',
-    hour: '2-digit', minute: '2-digit', hour12: false,
-  }).format(new Date(timestamp));
-  const elapsedMinutes = Math.floor(Math.max(0, now.getTime() - timestamp) / 60000);
-  let elapsedText;
-  if (elapsedMinutes < 1) elapsedText = '不到1分钟';
-  else if (elapsedMinutes < 60) elapsedText = `约${elapsedMinutes}分钟`;
-  else if (elapsedMinutes < 1440) elapsedText = `约${Math.floor(elapsedMinutes / 60)}小时`;
-  else elapsedText = `约${Math.floor(elapsedMinutes / 1440)}天`;
-  return `[消息时间：中国北京时间 ${formatted}；距当前约${elapsedText}]`;
+function getMessageTimeContext(history) {
+  return (history || []).map((message, index) => {
+    const timestamp = new Date(message.created_at).getTime();
+    const formatted = Number.isFinite(timestamp)
+      ? new Intl.DateTimeFormat('zh-CN', {
+          timeZone: 'Asia/Shanghai',
+          year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'long',
+          hour: '2-digit', minute: '2-digit', hour12: false,
+        }).format(new Date(timestamp))
+      : '时间未知';
+    const speaker = message.role === 'user' ? '茶茶' : '张舟';
+    return `第${index + 1}条（${speaker}）：${formatted}`;
+  }).join('\\n');
 }
 
 
@@ -309,6 +307,7 @@ app.post('/chat', async (req, res) => {
   }
 
   let ownsRequest = false;
+  let claimedRemarkTimestampForRequest = null;
   try {
     const { error: claimError } = await supabase.from('chat_requests').insert({
       session_id: sessionId,
@@ -392,17 +391,16 @@ app.post('/chat', async (req, res) => {
       .maybeSingle();
     if (appProfileError) throw appProfileError;
 
-    const historyMessages = await Promise.all((history || []).reverse().map(async (m) => {
-      const timeAnnotation = getMessageTimeAnnotation(m.created_at);
+    const chronologicalHistory = (history || []).reverse();
+    const messageTimeContext = getMessageTimeContext(chronologicalHistory);
+    const historyMessages = await Promise.all(chronologicalHistory.map(async (m) => {
       const match = m.role === 'user' && typeof m.content === 'string'
-        ? m.content.match(/^\[\[TEA_IMAGE:([^\]]+)\]\]\n?([\s\S]*)$/)
+        ? m.content.match(/^\\[\\[TEA_IMAGE:([^\\]]+)\\]\\]\\n?([\\s\\S]*)$/)
         : null;
-      if (!match) {
-        return { role: m.role, content: timeAnnotation + '\n' + (m.content || '') };
-      }
+      if (!match) return { role: m.role, content: m.content || '' };
       const { data: signed, error: signError } = await supabase.storage.from('chat-images').createSignedUrl(match[1], 60 * 60 * 24 * 365);
       if (signError) throw signError;
-      const parts = [{ type: 'text', text: timeAnnotation }];
+      const parts = [];
       if (match[2]?.trim()) parts.push({ type: 'text', text: match[2].trim() });
       parts.push({ type: 'image_url', image_url: { url: signed.signedUrl, detail: 'auto' } });
       return { role: m.role, content: parts };
@@ -464,6 +462,10 @@ ${getBeijingTimeContext()}
 [之前的记忆]
 ${memoryText || '暂无'}`
       },
+      {
+        role: 'system',
+        content: `【历史消息时间索引｜仅供内部理解】\\n${messageTimeContext}\\n这些时间只用于准确判断事件先后和“刚刚/之前/昨天”等时间关系。它们不是聊天正文、不是用户说过的话，绝对不要向茶茶复述、引用或展示这些时间索引，也不要输出“距当前多少分钟/小时/天”这类计算说明。正常聊天时只自然使用正确的时间表达；话题与时间无关时不要主动提时间。`
+      },
       ...historyMessages
     ];
 
@@ -485,9 +487,10 @@ ${memoryText || '暂无'}`
 
     const aiRemarkName = appProfile?.ai_remark_name?.trim() || '';
     const userRemarkName = appProfile?.user_remark_name?.trim() || '茶茶';
-    const lastAssistantMessage = (history || []).find((item) => item.role === 'assistant');
-    const aiRemarkUpdatedAt = appProfile?.ai_remark_updated_at ? new Date(appProfile.ai_remark_updated_at).getTime() : 0;
-    const needsRemarkReaction = Boolean(aiRemarkUpdatedAt && (!lastAssistantMessage || new Date(lastAssistantMessage.created_at).getTime() < aiRemarkUpdatedAt));
+    const { data: claimedRemarkTimestamp, error: remarkClaimError } = await supabase.rpc('claim_ai_remark_reaction');
+    if (remarkClaimError) throw remarkClaimError;
+    const needsRemarkReaction = Boolean(claimedRemarkTimestamp);
+    if (claimedRemarkTimestamp) claimedRemarkTimestampForRequest = claimedRemarkTimestamp;
     messages[0].content += `\n\n【茶茶给你的备注】\n当前备注是：“${aiRemarkName || '未设置'}”。这只是茶茶给你设置的一个备注/小标签，可能是可爱、搞怪、吐槽或带有情绪的小玩笑；它不改变你的本名、人格或你们的关系，也不要求你把它当成正式名字或每句话都用它自称。茶茶直接用这个备注叫你时，结合上下文理解是在叫你即可。${needsRemarkReaction ? '【这次有一条新的备注变化尚未回应】茶茶刚刚修改了给你的备注。请留意新备注本身的措辞和语气，并结合你们最近的聊天，自然地表达一点真实反应：可以觉得可爱、好笑、意外，轻轻吐槽，或好奇茶茶是不是在逗你、闹脾气；这些都只是可能性，不要武断认定她的动机，也不要过度解读。像恋人日常聊天一样顺势接住这件小事，回应一次即可，不要把它变成正式仪式或长篇分析。' : '备注没有新的待回应变化，不要无缘无故重新提起备注。'}\n你称呼茶茶时使用“${userRemarkName}”，自然使用即可，不要机械地每句都加称呼。`;
 
     // 5. 调 DeepSeek
@@ -530,6 +533,19 @@ ${memoryText || '暂无'}`
       throw assistantInsertError;
     }
 
+    if (claimedRemarkTimestampForRequest) {
+      const { error: remarkCompleteError } = await supabase
+        .from('app_profile')
+        .update({
+          ai_remark_reacted_at: claimedRemarkTimestampForRequest,
+          ai_remark_reaction_claimed_at: null
+        })
+        .eq('id', 1)
+        .eq('ai_remark_reaction_claimed_at', claimedRemarkTimestampForRequest);
+      if (remarkCompleteError) throw remarkCompleteError;
+      claimedRemarkTimestampForRequest = null;
+    }
+
     const reasoning = data.choices[0].message.reasoning_content || '';
     const { error: completeError } = await supabase.from('chat_requests')
       .update({ status: 'completed', reply, reasoning, updated_at: new Date().toISOString() })
@@ -547,6 +563,12 @@ ${memoryText || '暂无'}`
     });
 
   } catch (error) {
+    if (claimedRemarkTimestampForRequest) {
+      await supabase.from('app_profile')
+        .update({ ai_remark_reaction_claimed_at: null })
+        .eq('id', 1)
+        .eq('ai_remark_reaction_claimed_at', claimedRemarkTimestampForRequest);
+    }
     if (ownsRequest) {
       await supabase.from('chat_requests')
         .update({ status: 'failed', updated_at: new Date().toISOString() })
