@@ -2,6 +2,12 @@ alter table public.app_profile
   add column if not exists ai_remark_reacted_at timestamptz,
   add column if not exists ai_remark_reaction_claimed_at timestamptz;
 
+-- Existing remark changes have already been handled by the previous timestamp-based logic.
+-- Mark them acknowledged so the new mechanism does not replay an old reaction after deployment.
+update public.app_profile
+set ai_remark_reacted_at = ai_remark_updated_at
+where ai_remark_updated_at is not null;
+
 create or replace function public.claim_ai_remark_reaction()
 returns timestamptz
 language plpgsql
