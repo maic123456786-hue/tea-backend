@@ -161,12 +161,25 @@ async function compressMemory(sessionId) {
   if (memoryCompressionLocks.has(String(sessionId))) return;
   memoryCompressionLocks.add(String(sessionId));
   try {
-    // 只处理最早的 20 条可见消息；原文只有在摘要成功写入后才归档
+    // 永远保留最新 20 条原始消息供后续聊天读取，只压缩它们之前的旧消息。
+    // 先确定最新 20 条消息的时间边界，再从边界之前选择尚未归档的旧消息。
+    const { data: newestMessages, error: newestReadError } = await supabase
+      .from('messages')
+      .select('created_at')
+      .eq('session_id', sessionId)
+      .order('created_at', { ascending: false })
+      .limit(20);
+
+    if (newestReadError) throw newestReadError;
+    if (!newestMessages || newestMessages.length < 20) return;
+
+    const keepFrom = newestMessages[newestMessages.length - 1].created_at;
     const { data: oldMessages, error: readError } = await supabase
       .from('messages')
       .select('id, role, content')
       .eq('session_id', sessionId)
       .eq('visible', true)
+      .lt('created_at', keepFrom)
       .order('created_at', { ascending: true })
       .limit(20);
 
@@ -362,14 +375,14 @@ app.post('/chat', async (req, res) => {
       .eq('session_id', sessionId)
       .order('timestamp', { ascending: false });
 
-    // 3. 拉最近的可见消息
-    const { data: history } = await supabase
+    // 3. 拉最近 40 条原始消息。visible 只控制界面展示，不得让归档状态切断模型的近期上下文。
+    const { data: history, error: historyError } = await supabase
       .from('messages')
       .select('role, content, created_at')
       .eq('session_id', sessionId)
-      .eq('visible', true)
       .order('created_at', { ascending: false })
       .limit(40);
+    if (historyError) throw historyError;
 
 
     // 4. 组装上下文
